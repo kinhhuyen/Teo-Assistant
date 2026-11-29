@@ -77,4 +77,7 @@ Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
 teo_debug.log
+teo_debug.log*
 *.log
+*.tmp
+teo-code.txt

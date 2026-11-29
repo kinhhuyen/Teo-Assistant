@@ -273,6 +273,8 @@ class WakeWordEngine:
         self._in_verification = False
         self.stream: Optional[sd.RawInputStream] = None
         self.last_audio_time: float = time.time()
+        self.last_audio_frame_ts: float = time.monotonic()
+        self._mute_until: float = 0.0
         self._thread: Optional[threading.Thread] = None
         self.pre_buffer: collections.deque = collections.deque(maxlen=self.PRE_BUFFER_FRAMES)
         self._watchdog_thread: Optional[threading.Thread] = None
@@ -1022,6 +1024,15 @@ class WakeWordEngine:
         stream_alive = self.is_stream_alive()
         self._log_debug(f"[WakeWord][State] listening={bool(self.is_listening)}, stream_alive={stream_alive}")
 
+    def mute_for(self, seconds: float) -> None:
+        """Tạm ngắt xử lý âm thanh trong một khoảng thời gian (chống giọng phản hồi dội mic)."""
+        self._mute_until = time.monotonic() + max(0.0, float(seconds))
+        self._log_debug(f"[WakeWord] Đã đặt mute âm thanh trong {seconds:.2f}s")
+
+    def _audio_callback(self, *args, **kwargs) -> None:
+        """Callback ghi nhận frame từ phần cứng mic."""
+        self.last_audio_frame_ts = time.monotonic()
+
     def resume(self) -> None:
         """
         Kích hoạt lại việc lắng nghe Wake Word sau khi thực thi lệnh xong.
@@ -1183,6 +1194,7 @@ class WakeWordEngine:
         with self._lock:
             self.is_listening = True
             self._paused = False
+            self.last_audio_frame_ts = time.monotonic()
             self._last_trigger_time = time.time()
 
             # 8. Khởi động listen_thread mới
@@ -1274,7 +1286,13 @@ class WakeWordEngine:
                 raw_bytes = bytes(data)
 
                 # Cập nhật mốc thời gian nhận audio mới nhất mỗi chunk
+                self._audio_callback()
                 self.last_audio_time = time.time()
+
+                # Kiểm tra mute_for chống dội âm thanh phản hồi vào mic
+                if time.monotonic() < self._mute_until:
+                    pre_buffer.clear()
+                    continue
 
                 # 1. Kiểm tra Cooldown sau lần kích hoạt gần nhất
                 now = time.time()

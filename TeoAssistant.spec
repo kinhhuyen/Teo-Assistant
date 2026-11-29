@@ -31,6 +31,7 @@ datas += collect_data_files('silero_vad')
 
 # Gom các file dữ liệu cục bộ vào thư mục phân phối
 # - da.wav: Âm thanh phản hồi Wake Word ("Dạ")
+# - fb_open.wav, fb_close.wav, fb_search.wav, fb_system.wav, fb_error.wav, fb_unknown.wav: Âm thanh phản hồi kết quả (Mức độ 2)
 # - memory.json: Bộ nhớ đệm Fast Path
 # - learned_phonetics.json: Từ lóng / phiên âm
 # - offline_learning.json: Từ điển tự học Vosk
@@ -38,6 +39,12 @@ datas += collect_data_files('silero_vad')
 # (Không đóng gói config.json & my_voice.pkl để bản .exe trên máy khác không bị dính micro/giọng chủ cũ)
 local_assets = [
     ('da.wav', '.'),
+    ('fb_open.wav', '.'),
+    ('fb_close.wav', '.'),
+    ('fb_search.wav', '.'),
+    ('fb_system.wav', '.'),
+    ('fb_error.wav', '.'),
+    ('fb_unknown.wav', '.'),
     ('memory.json', '.'),
     ('learned_phonetics.json', '.'),
     ('offline_learning.json', '.'),
@@ -59,7 +66,6 @@ hiddenimports = [
     'PyQt6.QtCore',
     'PyQt6.QtGui',
     'PyQt6.QtWidgets',
-    'PyQt6.QtMultimedia',
     'PyQt6.sip',
 
     # Thu âm và nhận diện giọng nói
@@ -130,6 +136,9 @@ hiddenimports = list(dict.fromkeys(hiddenimports))
 
 # Các thư viện nặng không sử dụng, loại trừ để build nhanh và nhẹ dung lượng
 excludes = [
+    'edge_tts',
+    'av',
+    'aiohttp',
     'openwakeword',
     'onnxruntime',
     'faster_whisper',

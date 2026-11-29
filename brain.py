@@ -409,6 +409,7 @@ Danh sách Action hợp lệ:
 - close_app: {"action": "close_app", "name": "<tên app cần đóng>"}
 - search_web: {"action": "search_web", "query": "<từ khóa tìm kiếm đã được chuẩn hóa/sửa lỗi chính tả>"}
 - screenshot: {"action": "screenshot"}
+- turn_off_screen: {"action": "turn_off_screen"}
 - lock_screen: {"action": "lock_screen"}
 - shutdown: {"action": "shutdown"}
 - restart: {"action": "restart"}
@@ -889,7 +890,12 @@ Output: {"actions": [{"action": "screenshot"}, {"action": "shutdown"}]}
             if mapped_app:
                 return [{"action": "open_app", "name": mapped_app}]
 
-        # 14. FAST PATH LỆNH ĐÓNG/TẮT ỨNG DỤNG: "đóng [app]", "tắt [app]", "thoát [app]"
+        # 14. LỆNH TẮT MÀN HÌNH: "tắt màn hình", "tắt màn hình máy tính", "tắt màn hình pc"
+        # Bắt buộc đặt TRƯỚC lệnh đóng/tắt app để tránh nhận diện "màn hình" thành tên ứng dụng
+        if re.search(r"^(?:tắt|đóng|ngắt)\s+(?:màn\s+hình(?:\s+(?:máy\s+tính|pc))?|display|screen)$", cleaned):
+            return [{"action": "turn_off_screen"}]
+
+        # 15. FAST PATH LỆNH ĐÓNG/TẮT ỨNG DỤNG: "đóng [app]", "tắt [app]", "thoát [app]"
         match_close = re.match(
             r"^(?:đóng|tắt|thoát|dừng|kill|exit|quit)\s+(?:ứng\s+dụng|phần\s+mềm|app|trình\s+duyệt)?\s*(.+)$",
             cleaned
@@ -899,6 +905,9 @@ Output: {"actions": [{"action": "screenshot"}, {"action": "shutdown"}]}
             # Tắt máy / PC
             if raw_app in ("máy", "máy tính", "pc", "hệ thống"):
                 return [{"action": "shutdown"}]
+            # Tắt màn hình
+            if raw_app in ("màn hình", "màn hình máy tính", "màn hình pc", "display", "screen"):
+                return [{"action": "turn_off_screen"}]
             # Tắt wifi
             if re.match(r"^(?:wifi|wi-fi|mạng\s*wifi|mạng\s*wi-fi)$", raw_app):
                 return [{"action": "wifi", "state": "off"}]

@@ -13,13 +13,15 @@ Chức năng:
 
 import concurrent.futures
 import ctypes
+import io
 import os
 import socket
 from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Optional
+import wave
+from typing import Any, Dict, Optional, Tuple
 
 try:
     import psutil
@@ -146,7 +148,6 @@ from PyQt6.QtGui import (
     QPainter,
     QPixmap,
 )
-from PyQt6.QtMultimedia import QSoundEffect
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from actions import ActionExecutor
@@ -167,83 +168,233 @@ from utils import (
 from wake_word_engine import WakeWordEngine
 
 # =============================================================================
-# ÂM THANH PHẢN HỒI WAKE WORD ("DẠ" - da.wav)
+# ÂM THANH PHẢN HỒI WAKE WORD ("DẠ" - da.wav) & KẾT QUẢ MỨC ĐỘ 2 (fb_*.wav)
+# NẠP SẴN TRÊN RAM (_SOUND_CACHE) + ĐỆM 60ms ĐẦU / 40ms CUỐI + WINSOUND SND_MEMORY
 # =============================================================================
-_WAKE_SOUND_EFFECT: Optional[QSoundEffect] = None
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+_SOUND_CACHE: Dict[str, Tuple[bytes, float]] = {}
+_SOUND_CACHE_LOCK = threading.Lock()
+_SOUND_PLAY_LOCK = threading.Lock()
+_PRELOAD_SOUND_FILES = (
+    "da.wav",
+    "fb_open.wav",
+    "fb_close.wav",
+    "fb_search.wav",
+    "fb_system.wav",
+    "fb_error.wav",
+    "fb_unknown.wav",
+)
+_LEAD_SILENCE_SEC = 0.060   # 60ms khoảng lặng đầu giúp đánh thức loa êm, không cụt chữ
+_TRAIL_SILENCE_SEC = 0.040  # 40ms khoảng lặng cuối giúp kết thúc trọn vẹn
 
 
-def get_wake_sound_path() -> str:
+def get_sound_path(filename: str) -> str:
     """
-    Xác định đường dẫn chính xác đến tệp âm thanh da.wav:
+    Xác định đường dẫn chính xác đến tệp âm thanh (da.wav, fb_*.wav):
     - Khi đóng gói PyInstaller (.exe): Hỗ trợ sys._MEIPASS (_internal) và thư mục chứa file .exe.
     - Khi chạy mã nguồn: Lấy từ thư mục gốc dự án.
     """
-    # 1. Thử qua resource_path (hỗ trợ sys._MEIPASS khi đóng gói PyInstaller)
     try:
-        p = resource_path("da.wav")
+        p = resource_path(filename)
         if os.path.exists(p):
             return os.path.abspath(p)
     except Exception:
         pass
 
-    # 2. Thử qua get_exe_dir (thư mục chứa file .exe hoặc script)
     try:
-        p_exe = get_exe_dir() / "da.wav"
+        p_exe = get_exe_dir() / filename
         if p_exe.exists():
             return str(p_exe.resolve())
     except Exception:
         pass
 
-    # 3. sys._MEIPASS trực tiếp
     if hasattr(sys, "_MEIPASS"):
-        meipass_p = os.path.join(sys._MEIPASS, "da.wav")
+        meipass_p = os.path.join(sys._MEIPASS, filename)
         if os.path.exists(meipass_p):
             return os.path.abspath(meipass_p)
 
-    return str((Path(__file__).resolve().parent / "da.wav").resolve())
+    return str((Path(__file__).resolve().parent / filename).resolve())
 
 
-def init_wake_sound() -> Optional[QSoundEffect]:
+def get_wake_sound_path() -> str:
+    return get_sound_path("da.wav")
+
+
+def _load_sound_to_cache(filename: str) -> Optional[Tuple[bytes, float]]:
     """
-    Khởi tạo và nạp sẵn đối tượng QSoundEffect vào bộ nhớ trên luồng Qt chính.
-    Việc nạp trước giúp âm thanh phát ra ngay lập tức (0ms độ trễ) khi phát hiện Wake Word.
+    Đọc file WAV từ đĩa 1 lần duy nhất, giữ nguyên định dạng gốc (rate, channels, sampwidth),
+    tự động đệm 60ms khoảng lặng đầu và 40ms khoảng lặng cuối trên RAM, đóng gói thành bytes WAV
+    hoàn chỉnh và lưu vào _SOUND_CACHE[filename] = (wav_bytes, duration_sec).
     """
-    global _WAKE_SOUND_EFFECT
+    with _SOUND_CACHE_LOCK:
+        cached = _SOUND_CACHE.get(filename)
+        if cached is not None:
+            return cached
+
+    path = get_sound_path(filename)
+    if not os.path.exists(path):
+        print(f"[Sound Cảnh báo] Không tìm thấy file âm thanh '{filename}' tại: {path}", flush=True)
+        return None
+
     try:
-        if _WAKE_SOUND_EFFECT is None:
-            sound_path = get_wake_sound_path()
-            if not os.path.exists(sound_path):
-                print(f"[Sound Cảnh báo] Không tìm thấy tệp âm thanh 'da.wav' tại: {sound_path}", flush=True)
-                return None
+        with wave.open(path, "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            orig_nframes = wf.getnframes()
+            raw_frames = wf.readframes(orig_nframes)
 
-            effect = QSoundEffect()
-            effect.setSource(QUrl.fromLocalFile(sound_path))
-            effect.setVolume(1.0)
-            _WAKE_SOUND_EFFECT = effect
-            print(f"[Sound] Đã nạp thành công âm thanh Wake Word: '{sound_path}'", flush=True)
+        frame_bytes = nchannels * sampwidth
+        lead_frames = int(round(framerate * _LEAD_SILENCE_SEC))
+        trail_frames = int(round(framerate * _TRAIL_SILENCE_SEC))
+        silence_byte = b"\x80" if sampwidth == 1 else b"\x00"
+
+        padded_frames = (
+            silence_byte * (lead_frames * frame_bytes)
+            + raw_frames
+            + silence_byte * (trail_frames * frame_bytes)
+        )
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as out_wf:
+            out_wf.setnchannels(nchannels)
+            out_wf.setsampwidth(sampwidth)
+            out_wf.setframerate(framerate)
+            out_wf.writeframes(padded_frames)
+
+        wav_bytes = buf.getvalue()
+        orig_dur = orig_nframes / float(framerate)
+        duration_sec = (lead_frames + orig_nframes + trail_frames) / float(framerate)
+
+        with _SOUND_CACHE_LOCK:
+            _SOUND_CACHE[filename] = (wav_bytes, duration_sec)
+
+        print(
+            f"[Sound RAM] ✓ '{filename}': {framerate}Hz, {nchannels}ch, {sampwidth * 8}-bit | "
+            f"gốc={orig_dur:.3f}s -> đệm={duration_sec:.3f}s ({len(wav_bytes)} bytes)",
+            flush=True,
+        )
+        return wav_bytes, duration_sec
     except Exception as exc:
-        print(f"[Sound Lỗi] Không thể nạp âm thanh wake sound: {exc}", flush=True)
-    return _WAKE_SOUND_EFFECT
+        print(f"[Sound Lỗi] Không thể nạp '{filename}' vào RAM cache: {exc}", flush=True)
+        return None
 
 
-def play_wake_sound() -> None:
+def init_sound_cache() -> None:
+    """Nạp trước toàn bộ da.wav và 6 file fb_*.wav vào RAM 1 lần lúc khởi động."""
+    for fname in _PRELOAD_SOUND_FILES:
+        _load_sound_to_cache(fname)
+
+
+def _play_wav_bytes_blocking(filename: str, wav_bytes: bytes) -> None:
     """
-    Phát âm thanh 'Dạ' (da.wav) cực nhanh bằng QSoundEffect, hoàn toàn không gây block
-    luồng chính hay luồng thu âm, an toàn khi gọi từ bất kỳ thread nào.
+    Phát wav_bytes đồng bộ từ RAM bằng winsound.PlaySound (SND_MEMORY | SND_NODEFAULT).
+    TUYỆT ĐỐI KHÔNG kết hợp SND_MEMORY với SND_ASYNC (Windows ném RuntimeError).
+    Bảo vệ bằng _SOUND_PLAY_LOCK để tránh chồng tiếng.
     """
-    global _WAKE_SOUND_EFFECT
+    if winsound is None:
+        return
     try:
-        if _WAKE_SOUND_EFFECT is None:
-            init_wake_sound()
+        with _SOUND_PLAY_LOCK:
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    except Exception as e:
+        print(f"[Audio Cảnh báo] Lỗi phát âm thanh '{filename}': {e}", flush=True)
 
-        if _WAKE_SOUND_EFFECT is not None:
-            # An toàn trên mọi luồng: gọi trực tiếp nếu trên main thread, invoke qua QueuedConnection nếu từ worker thread
-            if QThread.currentThread() == _WAKE_SOUND_EFFECT.thread():
-                _WAKE_SOUND_EFFECT.play()
-            else:
-                QMetaObject.invokeMethod(_WAKE_SOUND_EFFECT, "play", Qt.ConnectionType.QueuedConnection)
-    except Exception as exc:
-        print(f"[Sound Cảnh báo] Lỗi khi phát âm thanh wake: {exc}", flush=True)
+
+def _play_wav_memory(filename: str, sync: bool = False) -> float:
+    """
+    Phát âm thanh WAV trực tiếp từ RAM cache (_SOUND_CACHE):
+    - sync=True: Phát đồng bộ trên luồng gọi (CHỈ dùng trên luồng nền Worker cho da.wav).
+    - sync=False: Khởi chạy daemon thread riêng phát đồng bộ dưới _SOUND_PLAY_LOCK
+      (tuyệt đối không dùng SND_ASYNC cùng SND_MEMORY, không chặn Qt Main Thread).
+    Trả về độ dài thực (duration_sec) của âm thanh.
+    """
+    cached = _SOUND_CACHE.get(filename)
+    if cached is None:
+        cached = _load_sound_to_cache(filename)
+    if cached is None:
+        return 0.0
+
+    wav_bytes, duration_sec = cached
+    if winsound is None:
+        return duration_sec
+
+    if sync:
+        _play_wav_bytes_blocking(filename, wav_bytes)
+    else:
+        t = threading.Thread(
+            target=_play_wav_bytes_blocking,
+            args=(filename, wav_bytes),
+            name=f"AudioPlay-{filename}",
+            daemon=True,
+        )
+        t.start()
+    return duration_sec
+
+
+def _play_wav_async(filename: str) -> float:
+    """Phát âm thanh bất đồng bộ từ RAM cache trên daemon thread riêng (không chặn luồng gọi)."""
+    return _play_wav_memory(filename, sync=False)
+
+
+def play_wake_sound(sync: bool = False) -> float:
+    """
+    Phát âm thanh 'Dạ' (da.wav) từ RAM cache.
+    - Trên luồng Worker nền: gọi play_wake_sound(sync=True) để phát trọn vẹn trước khi mở mic STT.
+    - Trên Qt Main Thread (test overlay): gọi play_wake_sound(sync=False).
+    """
+    return _play_wav_memory("da.wav", sync=sync)
+
+
+def play_feedback_sound(success: bool, category: str = "system") -> float:
+    """
+    Phát bất đồng bộ 1 trong 6 file giọng nói tiếng Việt đồng nhất (Mức độ 2) từ RAM cache:
+    - Thành công:
+        * 'open': fb_open.wav ("Đã mở rồi ạ")
+        * 'close': fb_close.wav ("Đã đóng rồi ạ")
+        * 'search': fb_search.wav ("Đang tìm ạ")
+        * 'system' (hoặc khác): fb_system.wav ("Xong rồi ạ")
+    - Thất bại:
+        * 'unknown': fb_unknown.wav ("Em chưa nghe rõ ạ")
+        * 'error' (hoặc khác): fb_error.wav ("Chưa làm được ạ")
+    Trả về độ dài thực (duration_sec) của file vừa phát để tính mute_for().
+    """
+    if success:
+        sound_map = {
+            "open": "fb_open.wav",
+            "close": "fb_close.wav",
+            "search": "fb_search.wav",
+            "system": "fb_system.wav",
+        }
+        wav_name = sound_map.get(category, "fb_system.wav")
+    else:
+        if category == "unknown":
+            wav_name = "fb_unknown.wav"
+        else:
+            wav_name = "fb_error.wav"
+
+    return _play_wav_memory(wav_name, sync=False)
+
+
+# Các hàm tương thích ngược
+def play_success_sound() -> float:
+    return play_feedback_sound(True, "system")
+
+
+def play_error_sound() -> float:
+    return play_feedback_sound(False, "error")
+
+
+def init_wake_sound() -> None:
+    _load_sound_to_cache("da.wav")
+
+
+def init_feedback_sounds() -> None:
+    init_sound_cache()
 
 
 def create_tray_icon() -> QIcon:
@@ -289,6 +440,7 @@ class CommandProcessingWorker(QThread):
     hide_overlay_sig = pyqtSignal()
     command_finished_sig = pyqtSignal()
     retrigger_sig = pyqtSignal()
+    feedback_sig = pyqtSignal(bool, str)
 
     def __init__(
         self,
@@ -385,6 +537,7 @@ class CommandProcessingWorker(QThread):
                 self.app_ref.is_processing = True
             self._abort_event.clear()
             self.touch("WORKER_START")
+            feedback_emitted = False
 
             stop_progress_watchdog = threading.Event()
             pipeline_finished = threading.Event()
@@ -413,7 +566,7 @@ class CommandProcessingWorker(QThread):
 
             pipeline_pool = None
             try:
-                # 1. Khi Worker bắt đầu: gọi wake.pause() và chờ đến khi wake.is_stream_alive() == False (tối đa 0.5s) rồi mới cho STT mở mic
+                # 1. Khi Worker bắt đầu: gọi wake.pause() và chờ đến khi wake.is_stream_alive() == False (tối đa 0.5s)
                 try:
                     self.wake_engine.pause()
                     t_wait = time.time()
@@ -422,12 +575,20 @@ class CommandProcessingWorker(QThread):
                 except Exception as pause_err:
                     print(f"[Worker Cảnh báo pause wake]: {pause_err}", flush=True)
 
-                # Mở Overlay và phát âm thanh "Dạ" (da.wav)
-                self.show_overlay_sig.emit("Tèo đang lắng nghe...")
-                play_wake_sound()
+                if self._abort_event.is_set():
+                    return
 
-                # Chờ 0.45s để loa phát xong tiếng "Dạ" (da.wav), chống mic thu ngược gây sai lệnh
-                if self._abort_event.wait(0.45):
+                # Mở Overlay (chạy bất đồng bộ về Qt Main Thread)
+                self.show_overlay_sig.emit("Tèo đang lắng nghe...")
+
+                # Nghỉ cực ngắn 0.06s cho driver âm thanh ổn định sau khi đóng mic Wake Word
+                if self._abort_event.wait(0.06):
+                    return
+
+                # Phát "Dạ" (da.wav) ĐỒNG BỘ từ RAM trên luồng nền Worker để phát trọn vẹn 100% trước khi mở mic STT
+                play_wake_sound(sync=True)
+
+                if self._abort_event.is_set():
                     return
 
                 # 2. Thu âm câu lệnh qua STT Engine (silence_limit=1.5s, max_duration=6.0s)
@@ -450,18 +611,17 @@ class CommandProcessingWorker(QThread):
                 if not audio_bytes:
                     if getattr(self.stt, "_wake_interrupted", False):
                         print("\n[Worker] ⚡ Bắt được 'Tèo đâu' trực tiếp trong lúc thu âm! Kích hoạt lại chu trình nghe lệnh mới...")
-                        self.show_overlay_sig.emit("Tèo đang lắng nghe...")
-                        play_wake_sound()
                         self._is_retriggering = True
                         self.retrigger_sig.emit()
                         return
 
                     if not self._abort_event.is_set():
-                        self.update_status_sig.emit("Không nghe thấy lệnh...")
-                        time.sleep(0.8)
+                        feedback_emitted = True
+                        self.feedback_sig.emit(False, "unknown")
                     return
 
                 def _pipeline_task():
+                    nonlocal feedback_emitted
                     if self._abort_event.is_set():
                         return
 
@@ -476,16 +636,14 @@ class CommandProcessingWorker(QThread):
 
                     if not user_text or not user_text.strip():
                         if not self._abort_event.is_set():
-                            self.update_status_sig.emit("Không nghe rõ câu lệnh...")
-                            time.sleep(0.8)
+                            feedback_emitted = True
+                            self.feedback_sig.emit(False, "unknown")
                         return
 
                     # KIỂM TRA NGẮT NGANG: NẾU CÂU LỆNH CHỨA TỪ KHÓA WAKE WORD ("mở tèo đâu", "tèo đâu mở excel"...)
                     if self.stt.is_wake_word_intercept(user_text):
                         print(f"\n[Worker] ⚡ Phát hiện từ khóa 'Tèo đâu' xen kẽ trong câu lệnh: \"{user_text}\"!")
                         print("[Worker] 🔄 Người dùng gọi lại để ngắt ngang -> Bỏ qua lệnh, kích hoạt lại trạng thái Wake Word!")
-                        self.show_overlay_sig.emit("Tèo đang lắng nghe...")
-                        play_wake_sound()
                         self._is_retriggering = True
                         self.retrigger_sig.emit()
                         return
@@ -510,18 +668,19 @@ class CommandProcessingWorker(QThread):
                         return
 
                     # 5. Thực thi các hành động
+                    exec_success = False
+                    category = "system"
                     if actions_list:
-                        for item in actions_list:
-                            if self._abort_event.is_set():
-                                return
-                            name_val = item.get("name") or item.get("action", "action")
-                            self.touch(f"ACTION_START_{name_val}")
-                            self.executor.execute([item])
-                            self.touch(f"ACTION_DONE_{name_val}")
-                            time.sleep(0.1)
+                        exec_success, category = self.executor.execute_with_category(actions_list)
+                    else:
+                        exec_success = False
+                        category = "unknown"
 
                     self.touch("WORKER_END")
-                    print("[Tèo Assistant] ✓ Đã hoàn thành lệnh. Sẵn sàng lắng nghe từ khóa tiếp theo.")
+                    if not self._abort_event.is_set():
+                        feedback_emitted = True
+                        self.feedback_sig.emit(exec_success, category)
+                    print(f"[Tèo Assistant] ✓ Đã hoàn thành lệnh (success={exec_success}, category='{category}'). Sẵn sàng lắng nghe từ khóa tiếp theo.")
 
                 # Thực thi pipeline và giám sát linh hoạt bằng Watchdog KHÔNG GÂY DEADLOCK
                 pipeline_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -547,8 +706,13 @@ class CommandProcessingWorker(QThread):
                     except Exception:
                         pass
 
-                # Chỉ ẩn overlay nếu không bị ngắt bởi trigger mới hoặc đang tái khởi động
-                if not self._abort_event.is_set() and not self._is_retriggering:
+                # Đảm bảo luôn phát tín hiệu feedback nếu chưa phát (trừ khi bị hủy ngang hoặc retrigger)
+                if not feedback_emitted and not self._abort_event.is_set() and not self._is_retriggering:
+                    feedback_emitted = True
+                    self.feedback_sig.emit(False, "error")
+
+                # Chỉ ẩn overlay nếu không có phản hồi đổi màu và không bị ngắt bởi trigger mới
+                if not self._abort_event.is_set() and not self._is_retriggering and not feedback_emitted:
                     self.hide_overlay_sig.emit()
 
         except Exception as exc:
@@ -556,6 +720,7 @@ class CommandProcessingWorker(QThread):
             import traceback
             traceback.print_exc()
         finally:
+            self._last_worker_end_ts = time.monotonic()
             self._is_busy = False
             if self.app_ref is not None:
                 self.app_ref.is_processing = False
@@ -610,8 +775,8 @@ class TeoAssistantApp:
         print("     KHỞI ĐỘNG TÈO ASSISTANT v1.2.0 (VOSK WAKE WORD & TRAY OVERLAY)")
         print("=" * 68)
 
-        # Nạp trước hiệu ứng âm thanh Wake Word ("Dạ" - da.wav)
-        init_wake_sound()
+        # Nạp trước toàn bộ da.wav và 6 file fb_*.wav vào RAM cache 1 lần lúc khởi động
+        init_sound_cache()
 
         # 2. Khởi tạo Giao diện Overlay
         print("[Tèo] [1/4] Đang khởi tạo giao diện Glow Orb Overlay...")
@@ -665,8 +830,11 @@ class TeoAssistantApp:
         except Exception:
             pass
 
+        # 8. Khởi động AudioWatchdog độc lập giám sát hệ thống (2.0s/chu kỳ)
+        self._start_system_watchdog()
+
     def _create_worker(self) -> CommandProcessingWorker:
-        """Tạo đối tượng Worker mới với state sạch và kết nối các tín hiệu."""
+        """Tạo đối tượng Worker mới với state sạch và kết nối các tín hiệu qua QueuedConnection."""
         worker = CommandProcessingWorker(
             stt=self.stt,
             brain=self.brain,
@@ -674,10 +842,119 @@ class TeoAssistantApp:
             wake_engine=self.wake_engine,
             app_ref=self,
         )
-        worker.show_overlay_sig.connect(self.overlay.show_overlay)
-        worker.update_status_sig.connect(self.overlay.set_status)
-        worker.hide_overlay_sig.connect(self.overlay.hide_overlay)
+        worker.show_overlay_sig.connect(self.overlay.show_overlay, Qt.ConnectionType.QueuedConnection)
+        worker.update_status_sig.connect(self.overlay.set_status, Qt.ConnectionType.QueuedConnection)
+        worker.hide_overlay_sig.connect(self.overlay.hide_overlay, Qt.ConnectionType.QueuedConnection)
+        worker.feedback_sig.connect(self._on_feedback, Qt.ConnectionType.QueuedConnection)
         return worker
+
+    def _on_feedback(self, success: bool, category: str = "system") -> None:
+        """
+        Xử lý phản hồi kết quả thực thi (Mức độ 2):
+        - Đổi màu quả cầu Glow Orb (success: xanh lá neon, error: đỏ cam) trong 0.9s, tuyệt đối không vẽ chữ.
+        - Phát âm thanh phản hồi giọng nói Mức độ 2 qua winsound:
+            * success + 'open': "Đã mở rồi ạ" (fb_open.wav)
+            * success + 'close': "Đã đóng rồi ạ" (fb_close.wav)
+            * success + 'search': "Đang tìm ạ" (fb_search.wav)
+            * success + 'system': "Xong rồi ạ" (fb_system.wav)
+            * fail + 'unknown': "Em chưa nghe rõ ạ" (fb_unknown.wav)
+            * fail + 'error': "Chưa làm được ạ" (fb_error.wav)
+        - Chống dội loa: yêu cầu WakeWordEngine bỏ qua âm thanh trong 1.2 giây.
+        """
+        try:
+            # 1. Đổi màu quả cầu Glow Orb trong 0.9s (an toàn đa luồng qua QueuedConnection)
+            if hasattr(self, "overlay") and self.overlay is not None:
+                self.overlay.show_feedback(success)
+
+            # 2. Phát âm thanh giọng nói tiếng Việt (bất đồng bộ từ RAM cache)
+            duration_sec = play_feedback_sound(success, category)
+
+            # 3. Chặn dội loa theo độ dài thực của file phản hồi (duration_sec + 0.35s)
+            if hasattr(self, "wake_engine") and self.wake_engine is not None:
+                mute_sec = (duration_sec if duration_sec > 0.0 else 1.0) + 0.35
+                self.wake_engine.mute_for(mute_sec)
+        except Exception as exc:
+            print(f"[Feedback Lỗi]: {exc}", flush=True)
+
+    def _start_system_watchdog(self) -> None:
+        """Khởi động luồng AudioWatchdog độc lập giám sát toàn bộ hệ thống."""
+        self._stop_system_watchdog = threading.Event()
+        self._system_watchdog_thread = threading.Thread(
+            target=self._system_watchdog_loop,
+            name="SystemAudioWatchdogThread",
+            daemon=True,
+        )
+        self._system_watchdog_thread.start()
+        print("[App] ✓ AudioWatchdog độc lập đã khởi động (chu kỳ 2.0s).", flush=True)
+
+    def _system_watchdog_loop(self) -> None:
+        """
+        Vòng lặp AudioWatchdog độc lập kiểm tra định kỳ mỗi 2.0s:
+        1. Cứu Zombie Mic Stream:
+           wake_engine.is_listening == True, not _in_verification, time.monotonic() - last_audio_frame_ts > 6.0
+           -> [Watchdog 🚑] Phát hiện Zombie Mic Stream (>6s không có frame) -> Ép force_reset_stream()!
+        2. Cứu kẹt giao diện Glow Orb:
+           Worker không bận (not worker_busy) mà quả cầu vẫn đang hiện quá 3.0s (kẹt UI)
+           -> [Watchdog 🚑] Phát hiện Glow Orb kẹt quá 3s sau khi xong lệnh -> Ép ẩn quả cầu! (hide_overlay)
+        3. Cứu Worker treo:
+           worker_busy == True mà quá 15s không có [Worker][Touch] mới
+           -> in log cảnh báo, gọi abort_and_reset(), ẩn quả cầu và ép resume()/force_reset_stream() cho mic.
+        """
+        while not self._stop_system_watchdog.wait(2.0):
+            try:
+                now_mono = time.monotonic()
+                now_wall = time.time()
+
+                # 1. CỨU ZOMBIE MIC STREAM
+                if hasattr(self, "wake_engine") and self.wake_engine is not None:
+                    is_listening = bool(self.wake_engine.is_listening)
+                    in_verify = getattr(self.wake_engine, "_in_verification", False)
+                    is_paused = getattr(self.wake_engine, "_paused", False)
+                    if is_listening and not in_verify and not is_paused:
+                        last_frame_ts = getattr(self.wake_engine, "last_audio_frame_ts", now_mono)
+                        idle_stream = now_mono - last_frame_ts
+                        if idle_stream > 6.0:
+                            print(
+                                f"[Watchdog 🚑] Phát hiện Zombie Mic Stream (>{idle_stream:.1f}s không có frame) -> Ép force_reset_stream()!",
+                                flush=True,
+                            )
+                            self.wake_engine.force_reset_stream()
+
+                # 2. CỨU KẸT GIAO DIỆN GLOW ORB
+                worker_busy = getattr(self.worker, "_is_busy", False) if hasattr(self, "worker") and self.worker is not None else False
+                if not worker_busy and hasattr(self, "overlay") and self.overlay is not None:
+                    shown_since = getattr(self.overlay, "shown_since", 0.0)
+                    last_end_ts = getattr(self.worker, "_last_worker_end_ts", 0.0) if hasattr(self, "worker") and self.worker is not None else 0.0
+                    since_worker_end = (now_mono - last_end_ts) if last_end_ts > 0.0 else (now_mono - shown_since)
+                    if shown_since > 0.0 and (now_mono - shown_since) > 3.0 and since_worker_end > 3.0:
+                        print(
+                            f"[Watchdog 🚑] Phát hiện Glow Orb kẹt quá {since_worker_end:.1f}s sau khi xong lệnh -> Ép ẩn quả cầu!",
+                            flush=True,
+                        )
+                        self.overlay.hide_overlay()
+
+                # 3. CỨU WORKER TREO
+                if worker_busy and hasattr(self, "worker") and self.worker is not None:
+                    last_prog = getattr(self.worker, "last_progress_time", now_wall)
+                    worker_stuck_time = now_wall - last_prog
+                    if worker_stuck_time > 15.0:
+                        last_stg = getattr(self.worker, "last_stage", "unknown")
+                        print(
+                            f"[Watchdog 🚑] Phát hiện Worker treo quá {worker_stuck_time:.1f}s tại stage '{last_stg}' -> Ép giải phóng!",
+                            flush=True,
+                        )
+                        self.worker.abort_and_reset()
+                        if hasattr(self, "overlay") and self.overlay is not None:
+                            self.overlay.hide_overlay()
+                        if hasattr(self, "wake_engine") and self.wake_engine is not None:
+                            try:
+                                self.wake_engine.resume()
+                                self.wake_engine.force_reset_stream()
+                            except Exception as res_err:
+                                print(f"[Watchdog 🚑] Lỗi reset mic sau cứu Worker: {res_err}", flush=True)
+
+            except Exception as loop_err:
+                print(f"[Watchdog Lỗi nội bộ]: {loop_err}", flush=True)
 
     def trigger_panic_reset(self, reason: str = "unknown") -> None:
         """Kích hoạt khôi phục hệ thống khi phát hiện treo hoặc kích hoạt khẩn cấp."""
@@ -1022,9 +1299,9 @@ class TeoAssistantApp:
             print("[App] Đã tạm dừng tính năng lắng nghe Wake Word.")
 
     def _test_show_overlay(self) -> None:
-        """Hiển thị overlay thử nghiệm trong 3 giây kèm âm thanh wake word."""
+        """Hiển thị overlay thử nghiệm trong 3 giây kèm âm thanh wake word (bất đồng bộ)."""
         self.overlay.show_overlay("Tèo đang thử nghiệm...")
-        play_wake_sound()
+        play_wake_sound(sync=False)
         QTimer.singleShot(3000, self.overlay.hide_overlay)
 
     def start(self) -> None:
@@ -1051,6 +1328,9 @@ class TeoAssistantApp:
     def quit(self) -> None:
         """Đóng an toàn toàn bộ ứng dụng và các tiến trình nền."""
         print("\n[App] Đang đóng Tèo Assistant...")
+        if hasattr(self, "_stop_system_watchdog"):
+            self._stop_system_watchdog.set()
+
         try:
             self.wake_engine.stop()
         except Exception:

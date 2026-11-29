@@ -22,7 +22,7 @@ import urllib.parse
 import webbrowser
 import winreg
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 # Đảm bảo in tiếng Việt có dấu không bị lỗi UnicodeEncodeError trên Console Windows
 if sys.platform.startswith("win"):
@@ -199,6 +199,7 @@ class ActionExecutor:
             self.pictures_dir = Path.home() / "Pictures"
         else:
             self.pictures_dir = Path(pictures_dir)
+        self.last_category: str = "system"
 
     def _get_volume_endpoint(self):
         """
@@ -342,7 +343,7 @@ class ActionExecutor:
 
         return None
 
-    def _handle_open_app(self, action: Dict[str, Any]) -> None:
+    def _handle_open_app(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý mở ứng dụng theo thứ tự ưu tiên:
         1. Các ứng dụng đặc biệt (Settings, Microsoft Store, GitHub).
@@ -354,7 +355,8 @@ class ActionExecutor:
         """
         name = action.get("name", "").strip().lower()
         if not name:
-            raise ValueError("Không có tên ứng dụng cần mở.")
+            print("[Action] [!] Không có tên ứng dụng cần mở.")
+            return False
 
         exe_name = self.APP_MAP.get(name, f"{name}.exe" if not name.endswith(".exe") else name)
         print(f"[Action] Đang tìm kiếm và mở ứng dụng: '{name}'...")
@@ -364,7 +366,7 @@ class ActionExecutor:
             try:
                 os.startfile("ms-settings:")
                 print(f"[Action] [✓] Đã mở Cài đặt (Settings) hệ thống Windows.")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở Settings: {exc}")
 
@@ -373,7 +375,7 @@ class ActionExecutor:
             try:
                 os.startfile("ms-windows-store:")
                 print(f"[Action] [✓] Đã mở Microsoft Store.")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở Microsoft Store: {exc}")
 
@@ -384,13 +386,13 @@ class ActionExecutor:
                 try:
                     os.startfile(github_desktop)
                     print(f"[Action] [✓] Đã mở GitHub Desktop.")
-                    return
+                    return True
                 except Exception:
                     pass
             try:
                 webbrowser.open("https://github.com")
                 print(f"[Action] [✓] Đã mở GitHub trên trình duyệt.")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở GitHub: {exc}")
 
@@ -399,7 +401,7 @@ class ActionExecutor:
             try:
                 webbrowser.open("https://www.youtube.com")
                 print(f"[Action] [✓] Đã mở YouTube trên trình duyệt.")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở YouTube: {exc}")
 
@@ -411,7 +413,7 @@ class ActionExecutor:
             try:
                 os.startfile(registry_path)
                 print(f"[Action] [✓] Đã mở thành công '{name}' từ Registry: {registry_path}")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở từ Registry '{registry_path}': {exc}")
 
@@ -423,7 +425,7 @@ class ActionExecutor:
             try:
                 os.startfile(default_path)
                 print(f"[Action] [✓] Đã mở thành công '{name}' từ đường dẫn mặc định: {default_path}")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở từ default path '{default_path}': {exc}")
 
@@ -432,7 +434,7 @@ class ActionExecutor:
             try:
                 os.startfile(candidate_path)
                 print(f"[Action] [✓] Đã mở thành công '{name}' từ đường dẫn ứng viên: {candidate_path}")
-                return
+                return True
             except Exception as exc:
                 print(f"[Action] [!] Lỗi khi mở từ candidate path '{candidate_path}': {exc}")
 
@@ -455,11 +457,11 @@ class ActionExecutor:
                     if exact_app_name:
                         ao.open(exact_app_name, match_closest=False, throw_error=True)
                         print(f"[Action] [✓] Đã mở thành công '{exact_app_name}' qua AppOpener.")
-                        return
+                        return True
                     else:
                         ao.open(name, match_closest=False, throw_error=True)
                         print(f"[Action] [✓] Đã mở thành công '{name}' qua AppOpener.")
-                        return
+                        return True
                 except (UnicodeDecodeError, Exception) as exc:
                     print(f"[Action] [!] AppOpener lỗi khi mở '{name}': {exc}. Fallback sang lệnh 'start' của Windows...")
                     app_opener_failed = True
@@ -487,7 +489,7 @@ class ActionExecutor:
         try:
             os.startfile(exe_name)
             print(f"[Action] [✓] Đã mở thành công '{name}' ({exe_name}) qua PATH hệ thống.")
-            return
+            return True
         except Exception:
             pass
 
@@ -515,13 +517,13 @@ class ActionExecutor:
         time.sleep(2.0)
         if self._is_process_running(name, exe_name):
             print(f"[Action] [✓] Đã mở thành công '{name}' qua lệnh 'start' của Windows.")
-            return
+            return True
 
         # NẾU SAU 2 GIÂY APP VẪN KHÔNG CHẠY: In cảnh báo ra log, không hiện popup
         app_display = name.capitalize()
         err_msg = f"Ứng dụng '{app_display}' chưa được cài đặt trên máy tính hoặc không thể khởi chạy."
         print(f"[Action Cảnh báo] [✗] {err_msg}")
-        return
+        return False
 
     def _is_process_running(self, name: str, exe_name: str = "") -> bool:
         """
@@ -674,55 +676,70 @@ class ActionExecutor:
             print(f"[Action] [!] {msg} ('{app_name}')")
             return msg
 
-    def _handle_close_app(self, action: Dict[str, Any]) -> None:
+    def _handle_close_app(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý đóng/tắt ứng dụng bằng psutil thông minh.
         """
         name = action.get("name", "").strip()
         if not name:
-            raise ValueError("Không có tên ứng dụng cần đóng.")
+            print("[Action] [!] Không có tên ứng dụng cần đóng.")
+            return False
 
         result_msg = self.close_app(name)
         if "Đã tắt" in result_msg:
             print(f"[Action] [✓] {result_msg}")
+            return True
         else:
             print(f"[Action] [!] {result_msg}: '{name}'")
+            return False
 
-    def _handle_search_web(self, action: Dict[str, Any]) -> None:
+    def _handle_search_web(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý tìm kiếm web qua Google bằng thư viện webbrowser.
         """
         query = action.get("query", "").strip()
         if not query:
-            raise ValueError("Từ khóa tìm kiếm không được để trống.")
+            print("[Action] [!] Từ khóa tìm kiếm không được để trống.")
+            return False
 
-        encoded_query = urllib.parse.quote(query)
-        search_url = f"https://www.google.com/search?q={encoded_query}"
+        try:
+            encoded_query = urllib.parse.quote(query)
+            search_url = f"https://www.google.com/search?q={encoded_query}"
 
-        print(f"[Action] Đang mở trình duyệt tìm kiếm: '{query}'...")
-        webbrowser.open(search_url)
-        print(f"[Action] [✓] Đã mở tìm kiếm Google thành công: {search_url}")
+            print(f"[Action] Đang mở trình duyệt tìm kiếm: '{query}'...")
+            webbrowser.open(search_url)
+            print(f"[Action] [✓] Đã mở tìm kiếm Google thành công: {search_url}")
+            return True
+        except Exception as exc:
+            print(f"[Action] [✗ Lỗi khi tìm kiếm web]: {exc}")
+            return False
 
-    def _handle_screenshot(self, action: Dict[str, Any]) -> None:
+    def _handle_screenshot(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý chụp ảnh màn hình bằng PIL.ImageGrab và lưu vào thư mục Pictures.
         """
         if ImageGrab is None:
-            raise RuntimeError("Chưa cài đặt thư viện Pillow! Vui lòng chạy: pip install Pillow")
+            print("[Action Cảnh báo] Chưa cài đặt thư viện Pillow! Vui lòng chạy: pip install Pillow")
+            return False
 
-        # Đảm bảo thư mục Pictures tồn tại
-        self.pictures_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            # Đảm bảo thư mục Pictures tồn tại
+            self.pictures_dir.mkdir(parents=True, exist_ok=True)
 
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        filename = f"screenshot_{timestamp}.png"
-        filepath = self.pictures_dir / filename
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            filename = f"screenshot_{timestamp}.png"
+            filepath = self.pictures_dir / filename
 
-        print(f"[Action] Đang chụp ảnh toàn màn hình...")
-        screenshot = ImageGrab.grab()
-        screenshot.save(filepath)
-        print(f"[Action] [✓] Đã lưu ảnh chụp màn hình tại: {filepath}")
+            print(f"[Action] Đang chụp ảnh toàn màn hình...")
+            screenshot = ImageGrab.grab()
+            screenshot.save(filepath)
+            print(f"[Action] [✓] Đã lưu ảnh chụp màn hình tại: {filepath}")
+            return True
+        except Exception as exc:
+            print(f"[Action] [✗ Lỗi chụp ảnh màn hình]: {exc}")
+            return False
 
-    def _handle_shutdown(self, action: Dict[str, Any]) -> None:
+    def _handle_shutdown(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý tắt máy tính sau 10 giây.
         """
@@ -735,10 +752,12 @@ class ActionExecutor:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi lệnh shutdown]: {exc}")
+            return False
 
-    def _handle_lock_screen(self, action: Dict[str, Any]) -> None:
+    def _handle_lock_screen(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý khóa màn hình máy tính (tương đương tổ hợp phím Windows + L).
         """
@@ -748,7 +767,7 @@ class ActionExecutor:
             res = ctypes.windll.user32.LockWorkStation()
             if res != 0:
                 print("[Action] [✓] Đã khóa màn hình thành công.")
-                return
+                return True
         except Exception as exc:
             print(f"[Action] Cảnh báo ctypes: {exc}")
 
@@ -761,10 +780,28 @@ class ActionExecutor:
                 stderr=subprocess.DEVNULL,
             )
             print("[Action] [✓] Đã gửi lệnh khóa màn hình qua rundll32.")
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi khóa màn hình]: {exc}")
+            return False
 
-    def _handle_restart(self, action: Dict[str, Any]) -> None:
+    def _handle_turn_off_screen(self, action: Optional[Dict[str, Any]] = None) -> bool:
+        """
+        Xử lý tắt màn hình máy tính (tắt đèn nền qua Windows API SendMessageW).
+        Chạm chuột hoặc bấm phím sẽ tự động bật màn hình sáng lại.
+        """
+        print("[Action] Đang gửi lệnh tắt màn hình máy tính (SC_MONITORPOWER)...")
+        try:
+            import ctypes
+            # HWND_BROADCAST = 0xFFFF, WM_SYSCOMMAND = 0x0112, SC_MONITORPOWER = 0xF170, 2 = Power off
+            ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+            print("[Action] [✓] Đã gửi lệnh tắt màn hình thành công.")
+            return True
+        except Exception as exc:
+            print(f"[Action] [✗ Lỗi tắt màn hình]: {exc}")
+            return False
+
+    def _handle_restart(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý khởi động lại máy tính (hẹn giờ 10 giây).
         """
@@ -779,10 +816,12 @@ class ActionExecutor:
                 stderr=subprocess.DEVNULL,
             )
             print(f"[Action] [✓] Đã lên lịch khởi động lại máy sau {timeout} giây.")
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi lệnh restart]: {exc}")
+            return False
 
-    def _handle_open_explorer(self, action: Dict[str, Any]) -> None:
+    def _handle_open_explorer(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý mở File Explorer (trình duyệt thư mục/tệp tin của Windows).
         """
@@ -804,15 +843,21 @@ class ActionExecutor:
                     stderr=subprocess.DEVNULL,
                 )
             print("[Action] [✓] Đã mở File Explorer thành công.")
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi mở File Explorer]: {exc}")
+            return False
 
-    def _handle_open_drive(self, action: Dict[str, Any]) -> None:
+    def _handle_open_drive(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý mở ổ đĩa Windows (C:\\, D:\\...) bằng os.startfile.
         Ví dụ: "mở ổ d", "mở ổ c" -> os.startfile("D:\\") hoặc os.startfile("C:\\")
         """
         raw_drive = str(action.get("drive", "")).strip().upper()
+        if not raw_drive:
+            print("[Action] [!] Thiếu thông tin ổ đĩa cần mở.")
+            return False
+
         # Trích xuất ký tự ổ đĩa (C, D, E...)
         match = re.search(r"([A-Z])", raw_drive)
         if match:
@@ -826,15 +871,16 @@ class ActionExecutor:
             try:
                 os.startfile(drive_path)
                 print(f"[Action] [✓] Đã mở ổ đĩa '{drive_path}' thành công.")
+                return True
             except Exception as exc:
                 print(f"[Action] [✗ Lỗi khi mở ổ đĩa {drive_path}]: {exc}")
-                raise
+                return False
         else:
             msg = f"Ổ đĩa '{drive_path}' không tồn tại trên hệ thống!"
             print(f"[Action] [✗ Cảnh báo] {msg}")
-            raise FileNotFoundError(msg)
+            return False
 
-    def _handle_open_folder(self, action: Dict[str, Any]) -> None:
+    def _handle_open_folder(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý mở thư mục hệ thống (Pictures, Downloads, Documents...) bằng os.startfile.
         Ví dụ:
@@ -843,6 +889,9 @@ class ActionExecutor:
             - "mở tài liệu" -> os.startfile(os.path.expanduser("~\\Documents"))
         """
         raw_folder = str(action.get("folder") or action.get("name") or "").strip().lower()
+        if not raw_folder:
+            print("[Action] [!] Thiếu thông tin thư mục cần mở.")
+            return False
 
         # Bảng ánh xạ thư mục phổ biến và phiên âm tiếng Việt
         folder_map = {
@@ -886,60 +935,68 @@ class ActionExecutor:
             try:
                 os.startfile(target_dir)
                 print(f"[Action] [✓] Đã mở thư mục '{target_dir}' thành công.")
+                return True
             except Exception as exc:
                 print(f"[Action] [✗ Lỗi khi mở thư mục {target_dir}]: {exc}")
-                raise
+                return False
         else:
             msg = f"Thư mục '{target_dir}' không tồn tại!"
             print(f"[Action] [✗ Cảnh báo] {msg}")
-            raise FileNotFoundError(msg)
+            return False
 
-    def _handle_volume(self, action: Dict[str, Any]) -> None:
+    def _handle_volume(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý điều chỉnh âm lượng hệ thống bằng pycaw:
         - Nếu có key 'percentage' (0 đến 100): đặt âm lượng hệ thống về đúng mức đó.
         - Nếu không có 'percentage': dùng 'direction' ('up' / 'down') để tăng/giảm 10%.
         """
-        volume_endpoint = self._get_volume_endpoint()
-        current_scalar = volume_endpoint.GetMasterVolumeLevelScalar()
-        old_pct = round(current_scalar * 100)
+        try:
+            volume_endpoint = self._get_volume_endpoint()
+            current_scalar = volume_endpoint.GetMasterVolumeLevelScalar()
+            old_pct = round(current_scalar * 100)
 
-        # 1. Trường hợp đặt âm lượng tuyệt đối theo phần trăm (percentage)
-        if "percentage" in action and action["percentage"] is not None:
-            raw_pct = action["percentage"]
-            if isinstance(raw_pct, str):
-                raw_pct = raw_pct.replace("%", "").strip()
-            try:
-                target_pct = float(raw_pct)
-            except (ValueError, TypeError):
-                raise ValueError(f"Giá trị percentage âm lượng không hợp lệ: '{action.get('percentage')}'")
+            # 1. Trường hợp đặt âm lượng tuyệt đối theo phần trăm (percentage)
+            if "percentage" in action and action["percentage"] is not None:
+                raw_pct = action["percentage"]
+                if isinstance(raw_pct, str):
+                    raw_pct = raw_pct.replace("%", "").strip()
+                try:
+                    target_pct = float(raw_pct)
+                except (ValueError, TypeError):
+                    print(f"[Action] [!] Giá trị percentage âm lượng không hợp lệ: '{action.get('percentage')}'")
+                    return False
 
-            # Đảm bảo giới hạn trong khoảng từ 0 đến 100
-            clamped_pct = max(0.0, min(100.0, target_pct))
-            new_scalar = clamped_pct / 100.0
+                # Đảm bảo giới hạn trong khoảng từ 0 đến 100
+                clamped_pct = max(0.0, min(100.0, target_pct))
+                new_scalar = clamped_pct / 100.0
+                volume_endpoint.SetMasterVolumeLevelScalar(new_scalar, None)
+                new_pct = round(clamped_pct)
+                print(f"[Action] [✓] Đã đặt âm lượng hệ thống về: {new_pct}% (âm lượng trước đó: {old_pct}%)")
+                return True
+
+            # 2. Trường hợp tăng/giảm tương đối theo direction ("up" hoặc "down")
+            direction = str(action.get("direction", "up")).strip().lower()
+            step = float(action.get("step", 0.1))  # Mỗi nấc thay đổi mặc định 10%
+
+            if direction == "up":
+                new_scalar = min(1.0, current_scalar + step)
+                direction_vn = "TĂNG"
+            elif direction == "down":
+                new_scalar = max(0.0, current_scalar - step)
+                direction_vn = "GIẢM"
+            else:
+                print(f"[Action] [!] Hướng điều chỉnh âm lượng không hợp lệ: '{direction}'")
+                return False
+
             volume_endpoint.SetMasterVolumeLevelScalar(new_scalar, None)
-            new_pct = round(clamped_pct)
-            print(f"[Action] [✓] Đã đặt âm lượng hệ thống về: {new_pct}% (âm lượng trước đó: {old_pct}%)")
-            return
+            new_pct = round(new_scalar * 100)
+            print(f"[Action] [✓] Đã {direction_vn} âm lượng: {old_pct}% -> {new_pct}%")
+            return True
+        except Exception as exc:
+            print(f"[Action] [✗ Lỗi điều khiển âm lượng]: {exc}")
+            return False
 
-        # 2. Trường hợp tăng/giảm tương đối theo direction ("up" hoặc "down")
-        direction = str(action.get("direction", "up")).strip().lower()
-        step = float(action.get("step", 0.1))  # Mỗi nấc thay đổi mặc định 10%
-
-        if direction == "up":
-            new_scalar = min(1.0, current_scalar + step)
-            direction_vn = "TĂNG"
-        elif direction == "down":
-            new_scalar = max(0.0, current_scalar - step)
-            direction_vn = "GIẢM"
-        else:
-            raise ValueError(f"Hướng điều chỉnh âm lượng không hợp lệ: '{direction}' (chỉ nhận 'up' hoặc 'down').")
-
-        volume_endpoint.SetMasterVolumeLevelScalar(new_scalar, None)
-        new_pct = round(new_scalar * 100)
-        print(f"[Action] [✓] Đã {direction_vn} âm lượng: {old_pct}% -> {new_pct}%")
-
-    def _handle_wifi(self, action: Dict[str, Any]) -> None:
+    def _handle_wifi(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý bật/tắt Wi-Fi bằng lệnh netsh interface set interface "Wi-Fi".
         """
@@ -959,10 +1016,12 @@ class ActionExecutor:
                 stderr=subprocess.DEVNULL,
             )
             print(f"[Action] [✓] Đã gửi lệnh {action_name} Wi-Fi thành công.")
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi điều khiển Wi-Fi]: {exc}")
+            return False
 
-    def _handle_bluetooth(self, action: Dict[str, Any]) -> None:
+    def _handle_bluetooth(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý bật/tắt Bluetooth bằng PowerShell Start-Service / Stop-Service bthserv.
         """
@@ -980,10 +1039,12 @@ class ActionExecutor:
                 stderr=subprocess.DEVNULL,
             )
             print(f"[Action] [✓] Đã gửi lệnh {action_name} Bluetooth thành công.")
+            return True
         except Exception as exc:
             print(f"[Action] [✗ Lỗi điều khiển Bluetooth]: {exc}")
+            return False
 
-    def _handle_brightness(self, action: Dict[str, Any]) -> None:
+    def _handle_brightness(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý tăng/giảm/đặt độ sáng màn hình bằng screen-brightness-control:
         - percentage: Đặt độ sáng tuyệt đối (0 - 100%).
@@ -991,7 +1052,7 @@ class ActionExecutor:
         """
         if sbc is None:
             print("[Action Cảnh báo] Thư viện screen-brightness-control chưa được cài đặt!")
-            return
+            return False
 
         try:
             current_brightness_list = sbc.get_brightness()
@@ -1007,7 +1068,7 @@ class ActionExecutor:
                 target_pct = max(0, min(100, round(float(raw_pct))))
                 sbc.set_brightness(target_pct)
                 print(f"[Action] [✓] Đã đặt độ sáng màn hình về: {target_pct}% (trước đó: {current_val}%)")
-                return
+                return True
 
             direction = str(action.get("direction", "up")).strip().lower()
             step = action.get("step", 10)
@@ -1020,22 +1081,27 @@ class ActionExecutor:
                 target_pct = min(100, current_val + step_val)
                 sbc.set_brightness(target_pct)
                 print(f"[Action] [✓] Đã TĂNG độ sáng màn hình: {current_val}% -> {target_pct}%")
+                return True
             elif direction == "down":
                 target_pct = max(0, current_val - step_val)
                 sbc.set_brightness(target_pct)
                 print(f"[Action] [✓] Đã GIẢM độ sáng màn hình: {current_val}% -> {target_pct}%")
+                return True
             else:
                 print(f"[Action Cảnh báo] Hướng điều chỉnh độ sáng không hợp lệ: {direction}")
+                return False
         except Exception as exc:
             print(f"[Action] [✗ Lỗi điều khiển độ sáng màn hình]: {exc}")
+            return False
 
-    def _handle_unknown(self, action: Dict[str, Any]) -> None:
+    def _handle_unknown(self, action: Dict[str, Any]) -> bool:
         """
         Xử lý khi câu lệnh không xác định hoặc không hiểu.
         """
         print("Xin lỗi, tôi không hiểu lệnh này.")
+        return False
 
-    def execute(self, actions: List[Dict[str, Any]]) -> None:
+    def execute(self, actions: List[Dict[str, Any]]) -> bool:
         """
         Thực thi tuần tự danh sách các action.
         Bọc mỗi action trong khối try/except độc lập để nếu 1 action gặp lỗi
@@ -1043,62 +1109,104 @@ class ActionExecutor:
 
         Args:
             actions: Danh sách các dict mô tả hành động (ví dụ từ brain.py).
+
+        Returns:
+            bool: False nếu danh sách rỗng, có 'unknown', hoặc bất kỳ hành động nào thất bại.
+                  True khi tất cả hành động hợp lệ đều thực thi thành công.
+                  (Ghi nhận nhóm phản hồi vào self.last_category).
         """
-        if not actions or not isinstance(actions, list):
+        if not actions or not isinstance(actions, list) or len(actions) == 0:
             print("[Action] Danh sách action trống hoặc không hợp lệ.")
-            return
+            self.last_category = "unknown"
+            return False
 
         total = len(actions)
         print(f"\n[ActionExecutor] Bắt đầu thực thi {total} hành động:")
 
+        all_success = True
+
         for index, item in enumerate(actions, 1):
             if not isinstance(item, dict):
                 print(f"[Action] [✗ Bỏ qua] Phần tử thứ {index} không phải là dict: {item}")
+                all_success = False
                 continue
 
             action_type = item.get("action", "unknown").strip().lower()
             print(f"\n--- [Hành động {index}/{total}: '{action_type}'] ---")
 
+            action_success = False
             try:
                 if action_type == "open_app":
-                    self._handle_open_app(item)
+                    action_success = bool(self._handle_open_app(item))
                 elif action_type == "close_app":
-                    self._handle_close_app(item)
+                    action_success = bool(self._handle_close_app(item))
                 elif action_type == "search_web":
-                    self._handle_search_web(item)
+                    action_success = bool(self._handle_search_web(item))
                 elif action_type == "screenshot":
-                    self._handle_screenshot(item)
+                    action_success = bool(self._handle_screenshot(item))
                 elif action_type == "shutdown":
-                    self._handle_shutdown(item)
+                    action_success = bool(self._handle_shutdown(item))
                 elif action_type == "lock_screen":
-                    self._handle_lock_screen(item)
+                    action_success = bool(self._handle_lock_screen(item))
+                elif action_type in ("turn_off_screen", "screen_off"):
+                    action_success = bool(self._handle_turn_off_screen(item))
                 elif action_type == "restart":
-                    self._handle_restart(item)
+                    action_success = bool(self._handle_restart(item))
                 elif action_type == "open_explorer":
-                    self._handle_open_explorer(item)
+                    action_success = bool(self._handle_open_explorer(item))
                 elif action_type == "open_drive":
-                    self._handle_open_drive(item)
+                    action_success = bool(self._handle_open_drive(item))
                 elif action_type == "open_folder":
-                    self._handle_open_folder(item)
+                    action_success = bool(self._handle_open_folder(item))
                 elif action_type == "volume":
-                    self._handle_volume(item)
+                    action_success = bool(self._handle_volume(item))
                 elif action_type == "wifi":
-                    self._handle_wifi(item)
+                    action_success = bool(self._handle_wifi(item))
                 elif action_type == "bluetooth":
-                    self._handle_bluetooth(item)
+                    action_success = bool(self._handle_bluetooth(item))
                 elif action_type == "brightness":
-                    self._handle_brightness(item)
+                    action_success = bool(self._handle_brightness(item))
                 elif action_type == "unknown":
                     self._handle_unknown(item)
+                    action_success = False
                 else:
                     print(f"[Action] [!] Hành động không được hỗ trợ: '{action_type}'")
                     self._handle_unknown(item)
+                    action_success = False
 
             except Exception as exc:
                 # Bắt lỗi độc lập từng action, in lỗi và vẫn tiếp tục vòng lặp
                 print(f"[Action] [✗ Lỗi thực thi '{action_type}']: {exc}")
+                action_success = False
 
-        print(f"\n[ActionExecutor] Hoàn thành toàn bộ {total} hành động.\n")
+            if not action_success:
+                all_success = False
+
+        # Phân loại nhóm phản hồi (category)
+        if not all_success:
+            is_only_unknown = all(
+                isinstance(it, dict) and it.get("action", "").strip().lower() == "unknown"
+                for it in actions
+            )
+            self.last_category = "unknown" if is_only_unknown else "error"
+        else:
+            types = [it.get("action", "").strip().lower() for it in actions if isinstance(it, dict)]
+            if any(t in ("open_app", "open_folder", "open_drive", "open_explorer") for t in types):
+                self.last_category = "open"
+            elif any(t in ("close_app",) for t in types):
+                self.last_category = "close"
+            elif any(t in ("search_web", "open_url") for t in types):
+                self.last_category = "search"
+            else:
+                self.last_category = "system"
+
+        print(f"\n[ActionExecutor] Hoàn thành toàn bộ {total} hành động (kết quả: {all_success}, category: '{self.last_category}').\n")
+        return all_success
+
+    def execute_with_category(self, actions: List[Dict[str, Any]]) -> Tuple[bool, str]:
+        """Thực thi và trả về cả (thành công, category)."""
+        ok = self.execute(actions)
+        return ok, self.last_category
 
 
 # Khối mã chạy thử nghiệm trực tiếp
